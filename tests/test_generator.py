@@ -130,5 +130,5 @@ def test_build_blade_urls_uses_modern_ibiza_reactview_routes():
 
     app = build_blade_urls({"id": "a-1", "name": "Adobe Reader", "category": "apps"})
     assert "Microsoft_Intune_Apps/SettingsMenu/~/0/appId/a-1" in app["overview"]
-    assert "Microsoft_Intune_Apps/SettingsMenu/~/1/appId/a-1" in app["properties"]
+    assert "Microsoft_Intune_Apps/SettingsMenu/~/2/appId/a-1" in app["properties"]
 

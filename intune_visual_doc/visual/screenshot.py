@@ -4,7 +4,6 @@ Captures Overview dashboards and Properties blades for documented policies.
 """
 
 import os
-import shutil
 import time
 from urllib.parse import quote
 from typing import Dict, Any, List, Optional
@@ -40,7 +39,7 @@ def build_blade_urls(policy: Dict[str, Any]) -> Dict[str, str]:
     if category == "apps" or cat_label == "Mobile Application":
         return {
             "overview": f"{app_base}/SettingsMenu/~/0/appId/{p_id}",
-            "properties": f"{app_base}/SettingsMenu/~/1/appId/{p_id}",
+            "properties": f"{app_base}/SettingsMenu/~/2/appId/{p_id}",
         }
 
     if category == "scripts" or cat_label == "Device Script":
@@ -80,6 +79,40 @@ def build_blade_urls(policy: Dict[str, Any]) -> Dict[str, str]:
 
 
 class ScreenshotManager:
+    DEFAULT_VIEWPORT_WIDTH = 1440
+    DEFAULT_VIEWPORT_HEIGHT = 900
+    MAX_VIEWPORT_HEIGHT = 12000
+
+    # Strict allowlist of settings accordion / collapsible group selectors.
+    # Never match Azure shell chrome (topbar menus, account menu, blade veils, or info balloons).
+    ACCORDION_SELECTORS = (
+        '.fxc-accordion-header[aria-expanded="false"]',
+        '.ms-Accordion-header[aria-expanded="false"]',
+        'button.ms-GroupHeader-expand[aria-expanded="false"]',
+        '[data-automationid="GroupedList"] button[aria-expanded="false"]',
+        '[role="treeitem"][aria-expanded="false"] > button',
+    )
+
+    # Selectors that switch an open blade from Overview/Monitor into its Properties view.
+    PROPERTIES_NAV_SELECTORS = (
+        'a.fxc-menu-item:has-text("Properties")',
+        '[role="tab"]:has-text("Properties")',
+        'button[role="tab"]:has-text("Properties")',
+        '.fxs-blade-navigation-item:has-text("Properties")',
+        'a:has-text("Properties")',
+    )
+
+    # Signals that an Intune blade or ReactView iframe has finished initial content render.
+    BLADE_READY_SELECTORS = (
+        '.fxc-accordion-header',
+        'text="Configuration settings"',
+        '[role="tab"]:has-text("Properties")',
+        'a.fxc-menu-item:has-text("Properties")',
+        'text="App information"',
+        'text="Compliance settings"',
+        'text="Enrollment options"',
+    )
+
     def __init__(self, output_dir: str = "docs", headless: bool = True):
         self.output_dir = os.path.abspath(output_dir)
         self.assets_dir = os.path.join(self.output_dir, "assets", "screenshots")
@@ -100,52 +133,240 @@ class ScreenshotManager:
             return True
         return False
 
-    @staticmethod
-    def _wait_for_blade_render(page: Page, timeout_sec: float = 5.0) -> None:
-        """Wait for Ibiza ReactView iframes and progress spinners to settle."""
+    @classmethod
+    def _wait_for_blade_render(cls, page: Page, timeout_sec: float = 10.0) -> None:
+        """Wait for Ibiza blades, ReactView iframes, and settings sections to finish rendering."""
         deadline = time.time() + timeout_sec
+        ready = False
         while time.time() < deadline:
+            if cls._is_login_or_error_page(page):
+                return
             try:
-                if len(page.frames) > 1:
-                    break
+                for frame in reversed(page.frames):
+                    for selector in cls.BLADE_READY_SELECTORS:
+                        try:
+                            if frame.locator(selector).first.count() > 0:
+                                ready = True
+                                break
+                        except Exception:
+                            continue
+                    if ready:
+                        break
             except Exception:
                 pass
+            if ready:
+                break
             time.sleep(0.4)
-        time.sleep(2.5)
+        time.sleep(1.8 if ready else 2.5)
 
-    @staticmethod
-    def _activate_properties_view(page: Page) -> None:
-        """Click the 'Properties' tab or scroll 'Configuration settings' into view inside React blades."""
+    @classmethod
+    def _activate_properties_view(cls, page: Page) -> bool:
+        """
+        Switch an open blade to its Properties view when a Properties tab or sidebar item exists.
+        Returns True if a Properties navigation item was clicked.
+        """
         current_url = page.url or ""
 
-        # 1. If not on unified PolicySummaryBlade, try clicking a 'Properties' tab or blade nav link
-        if "PolicySummaryBlade" not in current_url:
+        # On blades with a dedicated Properties tab or left-menu item (Compliance, Apps, Scripts), click it.
+        if "PolicySummaryBlade" not in current_url and "PolicySummaryReportBlade" not in current_url:
             for frame in reversed(page.frames):
-                for selector in (
-                    '[role="tab"]:has-text("Properties")',
-                    'a:has-text("Properties")',
-                    'button[role="tab"]:has-text("Properties")',
-                    '.fxs-blade-navigation-item:has-text("Properties")',
-                ):
+                for selector in cls.PROPERTIES_NAV_SELECTORS:
                     try:
                         loc = frame.locator(selector).first
                         if loc.count() > 0 and loc.is_visible():
                             loc.click(timeout=3000)
                             time.sleep(2.5)
-                            return
+                            return True
                     except Exception:
                         continue
 
-        # 2. On Unified Settings (PolicySummaryBlade), scroll Configuration settings into view
+        # On unified summary blades, scroll Configuration settings into view to trigger any lazy render.
         for frame in reversed(page.frames):
             try:
                 loc = frame.locator('text="Configuration settings"').first
                 if loc.count() > 0:
-                    loc.evaluate("el => el.scrollIntoView({block: 'center', behavior: 'instant'})")
-                    time.sleep(1.5)
-                    return
+                    loc.evaluate("el => el.scrollIntoView({block: 'start', behavior: 'instant'})")
+                    time.sleep(0.8)
+                    break
             except Exception:
                 continue
+        return False
+
+    @classmethod
+    def _expand_all_accordions(
+        cls,
+        page: Page,
+        max_rounds: int = 5,
+        max_clicks: int = 80,
+    ) -> int:
+        """
+        Expand all collapsed settings accordions and grouped sections across all frames.
+        Runs multiple rounds so nested child accordions revealed after parent expansion also open.
+        Returns total number of accordion/group items expanded.
+        """
+        total_expanded = 0
+
+        # 1. Click an explicit 'Expand all' button if the blade renders one.
+        for frame in page.frames:
+            try:
+                expand_all = frame.locator('button:has-text("Expand all")').first
+                if expand_all.count() > 0 and expand_all.is_visible():
+                    expand_all.click(timeout=3000)
+                    total_expanded += 1
+                    time.sleep(0.8)
+            except Exception:
+                continue
+
+        # 2. Iteratively expand collapsed accordion headers until none remain (or cap reached).
+        for _ in range(max_rounds):
+            if total_expanded >= max_clicks:
+                break
+            expanded_this_round = 0
+
+            for frame in page.frames:
+                for selector in cls.ACCORDION_SELECTORS:
+                    try:
+                        count = frame.locator(selector).count()
+                    except Exception:
+                        continue
+                    if count <= 0:
+                        continue
+
+                    # Track remaining budget and click each currently collapsed header safely.
+                    for idx in range(count):
+                        if total_expanded >= max_clicks:
+                            break
+                        try:
+                            # Always query the first still-collapsed item; fall back to idx if state didn't flip.
+                            loc = frame.locator(selector).first
+                            if loc.count() == 0:
+                                break
+                            if not loc.is_visible():
+                                alt = frame.locator(selector).nth(idx)
+                                if alt.count() == 0 or not alt.is_visible():
+                                    continue
+                                loc = alt
+                            loc.scroll_into_view_if_needed(timeout=2000)
+                            loc.click(timeout=3000)
+                            expanded_this_round += 1
+                            total_expanded += 1
+                            time.sleep(0.25)
+                        except Exception:
+                            continue
+
+            if expanded_this_round == 0:
+                break
+            time.sleep(0.5)
+
+        return total_expanded
+
+    @staticmethod
+    def _measure_blade_overflow(page: Page) -> int:
+        """
+        Measure the maximum vertical scroll overflow (scrollHeight - clientHeight) across
+        main blade content containers and ReactView iframes, ignoring narrow navigation sidebars.
+        """
+        js = """(isSubframe) => {
+            let maxOverflow = 0;
+            const checkEl = (el) => {
+                if (!el) return;
+                const sh = el.scrollHeight || 0;
+                const ch = el.clientHeight || 0;
+                const cw = el.clientWidth || 0;
+                if (ch < 200 || cw < 360 || sh <= ch + 20) return;
+                const cls = (el.className || '').toString();
+                if (cls.includes('fxs-sidebar') || cls.includes('fxc-menu-list') || cls.includes('fxs-blade-nav')) {
+                    return;
+                }
+                if (el.closest && el.closest('[role="navigation"], nav, .fxs-sidebar')) {
+                    return;
+                }
+                const overflow = sh - ch;
+                if (overflow > maxOverflow) {
+                    maxOverflow = overflow;
+                }
+            };
+
+            const bladeWrappers = document.querySelectorAll('.fxs-blade-content-wrapper');
+            bladeWrappers.forEach(checkEl);
+
+            const all = document.querySelectorAll('*');
+            for (const el of all) {
+                const st = getComputedStyle(el);
+                if (st.overflowY === 'auto' || st.overflowY === 'scroll') {
+                    checkEl(el);
+                }
+            }
+
+            if (isSubframe && document.documentElement) {
+                const docOverflow = (document.documentElement.scrollHeight || 0) - (document.documentElement.clientHeight || 0);
+                if (docOverflow > maxOverflow) {
+                    maxOverflow = docOverflow;
+                }
+            }
+            return maxOverflow;
+        }"""
+
+        max_overflow = 0
+        main_frame = getattr(page, "main_frame", None)
+        for frame in page.frames:
+            try:
+                is_sub = main_frame is not None and frame != main_frame
+                overflow = frame.evaluate(js, is_sub)
+                if isinstance(overflow, (int, float)) and overflow > max_overflow:
+                    max_overflow = int(overflow)
+            except Exception:
+                continue
+        return max_overflow
+
+    @classmethod
+    def _expand_viewport_to_fit_blade(
+        cls,
+        page: Page,
+        base_width: int = DEFAULT_VIEWPORT_WIDTH,
+        base_height: int = DEFAULT_VIEWPORT_HEIGHT,
+        max_height: int = MAX_VIEWPORT_HEIGHT,
+    ) -> int:
+        """
+        Grow the browser viewport height so scrollable Ibiza blade containers and ReactView
+        iframes expand to display all properties and expanded settings without clipping.
+        Returns the final viewport height applied.
+        """
+        current_height = base_height
+        for _ in range(2):
+            overflow = cls._measure_blade_overflow(page)
+            if overflow <= 20:
+                break
+            target_height = min(max_height, max(current_height, current_height + overflow + 140))
+            if target_height <= current_height:
+                break
+            page.set_viewport_size({"width": base_width, "height": target_height})
+            current_height = target_height
+            time.sleep(0.8)
+
+        # Reset scroll position cleanly: top of blade if everything fits, or 'Configuration settings' if capped.
+        if current_height >= max_height:
+            for frame in reversed(page.frames):
+                try:
+                    loc = frame.locator('text="Configuration settings"').first
+                    if loc.count() > 0:
+                        loc.evaluate("el => el.scrollIntoView({block: 'start', behavior: 'instant'})")
+                        break
+                except Exception:
+                    continue
+        else:
+            reset_js = """() => {
+                document.querySelectorAll('.fxs-blade-content-wrapper').forEach(el => { el.scrollTop = 0; });
+                if (document.documentElement) document.documentElement.scrollTop = 0;
+                if (document.body) document.body.scrollTop = 0;
+            }"""
+            for frame in page.frames:
+                try:
+                    frame.evaluate(reset_js)
+                except Exception:
+                    continue
+
+        return current_height
 
     @staticmethod
     def _inject_visual_markup(page: Page, policy: Dict[str, Any], view_label: str) -> None:
@@ -182,7 +403,7 @@ class ScreenshotManager:
         on_progress=None
     ) -> Dict[str, Dict[str, str]]:
         """
-        Capture overview and properties screenshots for a list of policies.
+        Capture overview and expanded properties screenshots for a list of policies.
         Uses the persistent browser profile (.auth/browser_profile) to preserve Entra SSO cookies.
         Returns a mapping of policy_id -> {"overview": "/abs/path", "properties": "/abs/path"}
         """
@@ -205,7 +426,7 @@ class ScreenshotManager:
                     launch_kwargs: Dict[str, Any] = {
                         "user_data_dir": user_data_path,
                         "headless": self.headless,
-                        "viewport": {"width": 1440, "height": 900},
+                        "viewport": {"width": self.DEFAULT_VIEWPORT_WIDTH, "height": self.DEFAULT_VIEWPORT_HEIGHT},
                         "device_scale_factor": 1,
                         "args": [
                             "--disable-blink-features=AutomationControlled",
@@ -226,12 +447,12 @@ class ScreenshotManager:
                     browser = p.chromium.launch(headless=self.headless)
                 context = browser.new_context(
                     storage_state=auth_file,
-                    viewport={"width": 1440, "height": 900},
+                    viewport={"width": self.DEFAULT_VIEWPORT_WIDTH, "height": self.DEFAULT_VIEWPORT_HEIGHT},
                     device_scale_factor=1,
                 )
 
             page = context.pages[0] if context.pages else context.new_page()
-            shared_url_cache: Dict[str, Dict[str, str]] = {}
+            last_loaded_url = ""
 
             for idx, policy in enumerate(policies, start=1):
                 p_id = policy.get("id")
@@ -249,23 +470,12 @@ class ScreenshotManager:
                 ov_path = os.path.join(policy_assets_dir, "overview.png")
                 pr_path = os.path.join(policy_assets_dir, "properties.png")
 
-                # Reuse capture when multiple policies share the exact same portal blade URL (e.g., Enrollment)
-                cache_key = f"{urls['overview']}|{urls['properties']}"
-                if cache_key in shared_url_cache:
-                    cached = shared_url_cache[cache_key]
-                    if cached.get("overview") and os.path.exists(cached["overview"]):
-                        shutil.copy2(cached["overview"], ov_path)
-                        shots["overview"] = ov_path
-                    if cached.get("properties") and os.path.exists(cached["properties"]):
-                        shutil.copy2(cached["properties"], pr_path)
-                        shots["properties"] = pr_path
-                    results[p_id] = shots
-                    continue
-
-                # 1. Capture Overview
+                # 1. Capture Overview (always at standard 1440x900 viewport)
                 try:
-                    page.goto(urls["overview"], timeout=25000)
-                    self._wait_for_blade_render(page)
+                    if urls["overview"] != last_loaded_url:
+                        page.goto(urls["overview"], timeout=25000)
+                        self._wait_for_blade_render(page)
+                        last_loaded_url = urls["overview"]
                     if not self._is_login_or_error_page(page):
                         self._inject_visual_markup(page, policy, "Overview")
                         page.screenshot(path=ov_path, full_page=False)
@@ -273,25 +483,39 @@ class ScreenshotManager:
                         shots["overview"] = ov_path
                 except Exception:
                     shots["overview"] = ""
+                    last_loaded_url = ""
 
-                # 2. Capture Properties Blade
+                # 2. Capture Expanded Properties Blade
                 try:
+                    switched_in_place = False
                     if urls["properties"] != urls["overview"]:
-                        page.goto(urls["properties"], timeout=25000)
-                        self._wait_for_blade_render(page)
+                        # Prefer clicking the blade's Properties nav item in-place (SPA-safe for Apps/Scripts)
+                        switched_in_place = self._activate_properties_view(page)
+                        if not switched_in_place:
+                            page.goto(urls["properties"], timeout=25000)
+                            self._wait_for_blade_render(page)
+                            last_loaded_url = urls["properties"]
                     else:
                         self._activate_properties_view(page)
 
                     if not self._is_login_or_error_page(page):
+                        self._expand_all_accordions(page)
+                        self._expand_viewport_to_fit_blade(page)
                         self._inject_visual_markup(page, policy, "Properties")
                         page.screenshot(path=pr_path, full_page=True)
                         self._remove_visual_markup(page)
                         shots["properties"] = pr_path
                 except Exception:
                     shots["properties"] = ""
+                finally:
+                    try:
+                        page.set_viewport_size({
+                            "width": self.DEFAULT_VIEWPORT_WIDTH,
+                            "height": self.DEFAULT_VIEWPORT_HEIGHT,
+                        })
+                    except Exception:
+                        pass
 
-                if shots["overview"] or shots["properties"]:
-                    shared_url_cache[cache_key] = shots
                 results[p_id] = shots
 
             try:
